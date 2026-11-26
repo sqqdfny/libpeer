@@ -1,6 +1,7 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <strings.h>
 #include <unistd.h>
 
 #include "agent.h"
@@ -77,6 +78,9 @@ struct PeerConnection {
   RtpDecoder vrtp_decoder;
   RtpDecoder artp_decoder;
 
+  int opus_pt;
+  uint32_t audio_last_ms;
+  int audio_clock_started;
   uint32_t remote_assrc;
   uint32_t remote_vssrc;
 
@@ -408,6 +412,7 @@ PeerConnection* peer_connection_create(PeerConfiguration* config) {
   pc->remote_message_max = 65536;
   pc->state = PEER_CONNECTION_NEW;
 
+  pc->opus_pt = PT_OPUS;
   pc->h264_pt = PT_H264;
 
   if (pc->config.audio_codec) {
@@ -416,6 +421,7 @@ PeerConnection* peer_connection_create(PeerConfiguration* config) {
 
     rtp_decoder_init(&pc->artp_decoder, pc->config.audio_codec,
                      pc->config.onaudiotrack, pc->config.user_data);
+    pc->artp_decoder.on_audio_packet = pc->config.on_audio_packet;
   }
 
   if (pc->config.video_codec) {
@@ -450,6 +456,18 @@ int peer_connection_send_audio(PeerConnection* pc, const uint8_t* buf, size_t le
   if (pc->state != PEER_CONNECTION_COMPLETED) {
     // LOGE("dtls_srtp not connected");
     return -1;
+  }
+  if (pc->config.on_audio_packet && (pc->opus_pt < 0 ||
+      pc->remote_media[SDP_MEDIA_AUDIO].direction == SDP_DIR_SENDONLY ||
+      pc->remote_media[SDP_MEDIA_AUDIO].direction == SDP_DIR_INACTIVE)) return -1;
+  if (pc->config.on_audio_packet) {
+    uint32_t now = ports_get_monotonic_time();
+    uint32_t elapsed = now - pc->audio_last_ms;
+    /* 恢复发送时，RTP 时钟须包含静音期间经过的采样数。 */
+    if (pc->audio_clock_started && elapsed > CONFIG_AUDIO_DURATION * 2)
+      pc->artp_encoder.timestamp += (elapsed - CONFIG_AUDIO_DURATION) * 48u;
+    pc->audio_last_ms = now;
+    pc->audio_clock_started = 1;
   }
   return rtp_encoder_encode(&pc->artp_encoder, buf, len);
 }
@@ -720,7 +738,14 @@ int peer_connection_loop(PeerConnection* pc) {
           }
 
           ssrc = rtp_get_ssrc(pc->agent_buf);
-          if (ssrc == pc->remote_assrc) {
+          if (pc->config.on_audio_packet &&
+              (pc->agent_buf[1] & 127) == pc->opus_pt && pc->opus_pt != pc->h264_pt &&
+              (!pc->remote_vssrc || ssrc != pc->remote_vssrc) &&
+              pc->remote_media[SDP_MEDIA_AUDIO].direction != SDP_DIR_RECVONLY &&
+              pc->remote_media[SDP_MEDIA_AUDIO].direction != SDP_DIR_INACTIVE) {
+            pc->remote_assrc = ssrc;
+            rtp_decoder_decode(&pc->artp_decoder, pc->agent_buf, pc->agent_ret);
+          } else if (!pc->config.on_audio_packet && ssrc == pc->remote_assrc) {
             rtp_decoder_decode(&pc->artp_decoder, pc->agent_buf, pc->agent_ret);
           } else if (ssrc == pc->remote_vssrc) {
             rtp_decoder_decode(&pc->vrtp_decoder, pc->agent_buf, pc->agent_ret);
@@ -769,6 +794,11 @@ void peer_connection_set_remote_description(PeerConnection* pc, const char* sdp,
   DtlsSrtpRole role = DTLS_SRTP_ROLE_SERVER;
   int is_update = 0;
   Agent* agent = &pc->agent;
+  uint8_t audio_formats[128] = {0};
+  if (pc->config.on_audio_packet) {
+    pc->opus_pt = -1;
+    pc->remote_assrc = 0;
+  }
 
   while ((line = strstr(start, "\r\n"))) {
     size_t line_size = (size_t)(line - start);
@@ -807,12 +837,31 @@ void peer_connection_set_remote_description(PeerConnection* pc, const char* sdp,
     } else if (strncmp(buf, "m=audio ", 8) == 0) {
       media_kind = SDP_MEDIA_AUDIO;
       ssrc = &pc->remote_assrc;
+      char *formats = strchr(buf + 8, ' ');
+      if (formats) formats = strchr(formats + 1, ' ');
+      while (formats && *formats) {
+        char *end;
+        long pt = strtol(formats, &end, 10);
+        if (end == formats) break;
+        if (pt >= 0 && pt < 128) audio_formats[pt] = 1;
+        formats = end;
+      }
       pc->remote_media[media_kind].mid[0] = '\0';
       pc->remote_media[media_kind].direction = SDP_DIR_NONE;
     } else if (strncmp(buf, "m=application ", 14) == 0) {
+      ssrc = NULL;
       media_kind = SDP_MEDIA_APPLICATION;
       pc->remote_media[media_kind].mid[0] = '\0';
       pc->remote_media[media_kind].direction = SDP_DIR_NONE;
+    }
+
+    if (media_kind == SDP_MEDIA_AUDIO && pc->config.on_audio_packet && !strncmp(buf,"a=rtpmap:",9)) {
+      char *end;
+      long pt = strtol(buf+9,&end,10);
+      if (pt >= 96 && pt <= 127 && audio_formats[pt] && !strcasecmp(end," opus/48000/2")) {
+        pc->opus_pt = (int)pt;
+        pc->artp_encoder.type = (RtpPayloadType)pt;
+      }
     }
 
     if ((val_start = strstr(buf, "a=ssrc:")) && ssrc) {
@@ -899,6 +948,8 @@ static const char* peer_connection_create_sdp(PeerConnection* pc, SdpType sdp_ty
   memset(&gen, 0, sizeof(gen));
   gen.is_answer = (sdp_type == SDP_TYPE_ANSWER);
   gen.h264_pt = pc->h264_pt;
+  gen.opus_pt = pc->opus_pt;
+  if (pc->config.on_audio_packet && gen.is_answer && pc->opus_pt < 0) return NULL;
   gen.anchor_port = SDP_DATACHANNEL_PORT;
   gen.max_message_size = pc->sctp.negotiated ? SCTP_SINGLE_MESSAGE_MAX : 262144;
   memcpy(gen.remote, pc->remote_media, sizeof(gen.remote));

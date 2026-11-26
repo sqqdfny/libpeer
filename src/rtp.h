@@ -75,6 +75,7 @@ typedef struct RtpDecoder RtpDecoder;
 typedef void (*RtpOnPacket)(uint8_t* packet, size_t bytes, void* user_data);
 
 struct RtpDecoder {
+  void (*on_audio_packet)(const uint8_t*, size_t, uint16_t, uint32_t, void*);
   RtpPayloadType type;
   RtpOnPacket on_packet;
   int (*decode_func)(RtpDecoder* rtp_decoder, uint8_t* data, size_t size);

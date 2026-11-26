@@ -208,6 +208,7 @@ static int rtp_encoder_encode_h264(RtpEncoder* rtp_encoder, uint8_t* buf, size_t
 }
 
 static int rtp_encoder_encode_generic(RtpEncoder* rtp_encoder, uint8_t* buf, size_t size) {
+  if (size > CONFIG_MTU - sizeof(RtpHeader)) return -1;
   RtpHeader* rtp_header = (RtpHeader*)rtp_encoder->buf;
   rtp_header->version = 2;
   rtp_header->padding = 0;
@@ -314,14 +315,34 @@ static int rtp_decode_h264(RtpDecoder* rtp_decoder, uint8_t* buf, size_t size) {
 }
 
 static int rtp_decode_generic(RtpDecoder* rtp_decoder, uint8_t* buf, size_t size) {
-  RtpPacket* rtp_packet = (RtpPacket*)buf;
-  if (rtp_decoder->on_packet != NULL)
-    rtp_decoder->on_packet(rtp_packet->payload, size - sizeof(RtpHeader), rtp_decoder->user_data);
-  // even if there is no callback set, assume everything is ok for caller and do not return an error
+  if (size < 12 || (buf[0] >> 6) != 2) return -1;
+  size_t start = 12 + 4 * (buf[0] & 15);
+  if (start > size) return -1;
+  if (buf[0] & 0x10) {
+    if (size - start < 4) return -1;
+    size_t words = ((unsigned)buf[start+2] << 8) | buf[start+3];
+    start += 4 + 4 * words;
+    if (start > size) return -1;
+  }
+  size_t end = size;
+  if (buf[0] & 0x20) {
+    unsigned pad = buf[size-1];
+    if (!pad || pad > size-start) return -1;
+    end -= pad;
+  }
+  if (start == end) return -1;
+  if (rtp_decoder->on_audio_packet) {
+    uint16_t seq = ((unsigned)buf[2] << 8) | buf[3];
+    uint32_t ts = ((uint32_t)buf[4]<<24) | ((uint32_t)buf[5]<<16) | ((uint32_t)buf[6]<<8) | buf[7];
+    rtp_decoder->on_audio_packet(buf+start, end-start, seq, ts, rtp_decoder->user_data);
+  } else if (rtp_decoder->on_packet) {
+    rtp_decoder->on_packet(buf+start, end-start, rtp_decoder->user_data);
+  }
   return (int)size;
 }
 
 void rtp_decoder_init(RtpDecoder* rtp_decoder, MediaCodec codec, RtpOnPacket on_packet, void* user_data) {
+  rtp_decoder->on_audio_packet = NULL;
   rtp_decoder->on_packet = on_packet;
   rtp_decoder->user_data = user_data;
 

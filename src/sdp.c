@@ -154,11 +154,12 @@ void sdp_append_opus(char* sdp, SdpGenerateParam* gen) {
     direction = sdp_answer_direction(gen->remote[SDP_MEDIA_AUDIO].direction);
   }
 
-  sdp_append(sdp, "m=audio %d UDP/TLS/RTP/SAVPF 111", port);
+  int pt = gen->opus_pt > 0 ? gen->opus_pt : 111;
+  sdp_append(sdp, "m=audio %d UDP/TLS/RTP/SAVPF %d", port, pt);
   if (is_answer && !is_anchor)
     sdp_append(sdp, "a=bundle-only");
   sdp_append(sdp, "c=IN IP4 0.0.0.0");
-  sdp_append(sdp, "a=rtpmap:111 opus/48000/2");
+  sdp_append(sdp, "a=rtpmap:%d opus/48000/2", pt);
   sdp_append(sdp, "a=ssrc:6 cname:webrtc-opus");
   sdp_append(sdp, "a=%s", sdp_direction_name(direction));
   sdp_append(sdp, "a=mid:%s", mid);

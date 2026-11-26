@@ -113,6 +113,8 @@ typedef struct PeerConfiguration {
 
   int enable_remb; /* 默认 0；通过 RTCP 获取带宽反馈，不使用 DataChannel */
 
+  /* 接收侧短时借用明文载荷，序号与时间戳为宿主字节序。 */
+  void (*on_audio_packet)(const uint8_t*, size_t, uint16_t, uint32_t, void*);
 } PeerConfiguration;
 
 typedef struct PeerConnection PeerConnection;

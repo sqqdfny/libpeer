@@ -47,6 +47,7 @@ typedef struct SdpRembCapabilities {
 typedef struct SdpGenerateParam {
   int is_answer;
   int h264_pt;
+  int opus_pt;
   int anchor_port;
   unsigned max_message_size;
   int enable_remb;
